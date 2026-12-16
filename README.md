@@ -133,7 +133,7 @@ Se conectar mas ficar sem audio, olhe o campo `Audio` na pagina:
 - `sinal baixo`: existe audio chegando, mas o nivel esta baixo. O HLS usa `AUDIO_FILTER` para normalizar o volume antes de enviar ao navegador.
 - valor em `dBFS / pico`: o audio esta chegando no container; se ainda nao ouvir, recarregue o player ou confira volume/mudo no navegador/celular.
 
-Se o audio zerar por mais de `SILENCE_RESTART_SECONDS`, o container reinicia o client EchoWarp automaticamente. Defina `SILENCE_RESTART_SECONDS=0` para desativar esse watchdog.
+Sil?ncio normal n?o reinicia o cliente por padr?o (`SILENCE_RESTART_SECONDS=0`). Se desejar ativar o watchdog de sil?ncio, configure um tempo em segundos. Em instala??es existentes, revise o `.env`, pois valores antigos continuam sendo aplicados.
 
 ## Gravacoes e desconexao
 

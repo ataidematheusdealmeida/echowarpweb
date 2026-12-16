@@ -86,6 +86,7 @@ let savedServers = [];
 let scanResults = [];
 let editingServerId = "";
 let currentAudioLevel = 0;
+let audioHistory = [];
 let meterAnimationId;
 const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 let recordingBusy = false;
@@ -412,6 +413,8 @@ async function refreshStatus() {
     stream.textContent = data.hls_ready ? streamUrl : "preparando stream";
     audioLevel.textContent = formatAudioLevel(data.audio_level);
     updateMeterLevel(data.audio_level);
+    audioHistory = data.audio_history || [];
+    drawAudioTimeline();
     const recording = data.recording || {};
     document.getElementById("recordingState").textContent = recording.error || (recording.active ? "Gravando no servidor" : "Sem gravacao ativa");
     document.getElementById("recordButton").disabled = recordingBusy || recording.active || data.state !== "connected";
@@ -866,6 +869,35 @@ window.addEventListener("beforeunload", () => {
 });
 
 const historySeek = document.getElementById("historySeek");
+const audioTimeline = document.getElementById("audioTimeline");
+function drawAudioTimeline() {
+  if (!audioTimeline.getContext) return;
+  const ctx = audioTimeline.getContext("2d");
+  if (!ctx) return;
+  const width = audioTimeline.clientWidth || 300;
+  const height = 34;
+  if (audioTimeline.width !== width) audioTimeline.width = width;
+  if (audioTimeline.height !== height) audioTimeline.height = height;
+  ctx.clearRect(0, 0, width, height);
+  const range = historyRange();
+  if (!range || !audioHistory.length) return;
+  // The meter and HLS timestamps share the server clock; align their newest samples to live.
+  const end = audioHistory[audioHistory.length - 1][0];
+  const span = range.end - range.start;
+  const columns = Math.max(1, Math.floor(width / 3));
+  const peaks = new Float32Array(columns);
+  for (const [timestamp, peak] of audioHistory) {
+    const x = Math.floor((span - (end - timestamp)) / span * columns);
+    if (x >= 0 && x < columns) peaks[x] = Math.max(peaks[x], peak);
+  }
+  ctx.fillStyle = "#35c6a4";
+  for (let x = 0; x < columns; x++) {
+    if (peaks[x] <= 0.002) continue;
+    const bar = Math.max(2, Math.min(height - 2, Math.sqrt(peaks[x]) * height));
+    ctx.fillRect(x * 3, (height - bar) / 2, 2, bar);
+  }
+}
+
 const playbackSpeed = document.getElementById("playbackSpeed");
 playbackSpeed.value = "1";
 function resetPlaybackSpeed() {
@@ -918,6 +950,7 @@ function updateMediaControls() {
   live.setAttribute("aria-label", atLive ? "Ao vivo" : "Voltar ao vivo");
   document.getElementById("playbackPosition").textContent = nearLive ? (paused ? "Pausado" : player.readyState < 3 ? "Carregando" : "0:00") : `−${historyTime(delay)}`;
   historySeek.max = Math.floor(range.end - range.start);
+  if (audioTimeline.clientWidth && audioTimeline.width !== audioTimeline.clientWidth) drawAudioTimeline();
   if (!seekingHistory) historySeek.value = Math.max(0, player.currentTime - range.start);
   historySeek.style.setProperty("--played", `${Math.min(100, Number(historySeek.value) / Math.max(1, Number(historySeek.max)) * 100)}%`);
   historySeek.setAttribute("aria-valuetext", `${historyTime(range.end - range.start - Number(historySeek.value))} atras`);

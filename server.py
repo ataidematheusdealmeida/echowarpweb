@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import array
 import concurrent.futures
+from collections import deque
 import contextlib
 import hashlib
 import hmac
@@ -352,6 +353,7 @@ class EchoWarpController:
         self.ffmpeg_proc = None
         self.echowarp_proc = None
         self.audio_meter_proc = None
+        self.audio_history = deque(maxlen=1800)
         self.audio_level = {
             "ok": False,
             "rms": 0.0,
@@ -544,12 +546,12 @@ class EchoWarpController:
         threading.Thread(target=self.monitor_audio_level, daemon=True).start()
 
     def start_silence_watchdog(self):
-        seconds = env_int("SILENCE_RESTART_SECONDS", 45)
+        seconds = env_int("SILENCE_RESTART_SECONDS", 0)
         if seconds > 0:
             threading.Thread(target=self.monitor_silence, daemon=True).start()
 
     def monitor_silence(self):
-        restart_after = env_int("SILENCE_RESTART_SECONDS", 45)
+        restart_after = env_int("SILENCE_RESTART_SECONDS", 0)
         cooldown = env_int("SILENCE_RESTART_COOLDOWN_SECONDS", 120)
         dbfs_threshold = env_float("SILENCE_DBFS_THRESHOLD", -88.0)
         peak_threshold = env_float("SILENCE_PEAK_THRESHOLD", 0.0005)
@@ -641,6 +643,12 @@ class EchoWarpController:
                     )
                     with self.lock:
                         self.audio_level.update(level)
+                        bucket = int(time.time())
+                        peak = float(level.get("peak", 0))
+                        if self.audio_history and self.audio_history[-1][0] == bucket:
+                            self.audio_history[-1] = (bucket, max(self.audio_history[-1][1], peak))
+                        else:
+                            self.audio_history.append((bucket, peak))
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -1377,6 +1385,8 @@ class EchoWarpHandler(BaseHTTPRequestHandler):
             data = dict(self.server.controller.status)
             data["config"] = redacted_config(self.server.controller.config)
             data["audio_level"] = dict(self.server.controller.audio_level)
+            with self.server.controller.lock:
+                data["audio_history"] = list(self.server.controller.audio_history)
             data["hls_ready"] = (HLS_DIR / "live.m3u8").exists()
             data["recording"] = self.server.controller.recording_status()
             self.send_json(data)
