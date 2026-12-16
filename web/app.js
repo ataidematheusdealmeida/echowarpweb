@@ -87,6 +87,9 @@ let scanResults = [];
 let editingServerId = "";
 let currentAudioLevel = 0;
 let audioHistory = [];
+const zoomWindows = [1800, 600, 120, 30];
+let zoomIndex = 0;
+let zoomEnd = null;
 let meterAnimationId;
 const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 let recordingBusy = false;
@@ -879,15 +882,17 @@ function drawAudioTimeline() {
   if (audioTimeline.width !== width) audioTimeline.width = width;
   if (audioTimeline.height !== height) audioTimeline.height = height;
   ctx.clearRect(0, 0, width, height);
-  const range = historyRange();
-  if (!range || !audioHistory.length) return;
+  const range = timelineRange();
+  const full = historyRange();
+  if (!range || !full || !audioHistory.length) return;
   // The meter and HLS timestamps share the server clock; align their newest samples to live.
   const end = audioHistory[audioHistory.length - 1][0];
   const span = range.end - range.start;
+  const offset = full.end - range.end;
   const columns = Math.max(1, Math.floor(width / 3));
   const peaks = new Float32Array(columns);
   for (const [timestamp, peak] of audioHistory) {
-    const x = Math.floor((span - (end - timestamp)) / span * columns);
+    const x = Math.floor((span - offset - (end - timestamp)) / span * columns);
     if (x >= 0 && x < columns) peaks[x] = Math.max(peaks[x], peak);
   }
   ctx.fillStyle = "#35c6a4";
@@ -921,6 +926,29 @@ function historyRange() {
   const end = player.seekable.end(player.seekable.length - 1);
   return { start: Math.max(player.seekable.start(0), end - 1800), end };
 }
+function timelineRange() {
+  const full = historyRange();
+  if (!full || !zoomIndex) return full;
+  const span = Math.min(zoomWindows[zoomIndex], full.end - full.start);
+  if (zoomEnd == null) zoomEnd = full.end;
+  if (!player.paused && player.currentTime > zoomEnd) zoomEnd = player.currentTime + span / 2;
+  zoomEnd = Math.max(full.start + span, Math.min(full.end, zoomEnd));
+  return { start: zoomEnd - span, end: zoomEnd };
+}
+function changeZoom(delta) {
+  const old = timelineRange();
+  zoomIndex = Math.max(0, Math.min(zoomWindows.length - 1, zoomIndex + delta));
+  const full = historyRange();
+  if (full && zoomIndex) {
+    const span = Math.min(zoomWindows[zoomIndex], full.end - full.start);
+    const center = old ? Math.max(old.start, Math.min(old.end, player.currentTime)) : player.currentTime;
+    zoomEnd = Math.max(full.start + span, Math.min(full.end, center + span / 2));
+  } else zoomEnd = null;
+  updateMediaControls();
+  drawAudioTimeline();
+}
+document.getElementById("zoomIn").addEventListener("click", () => changeZoom(1));
+document.getElementById("zoomOut").addEventListener("click", () => changeZoom(-1));
 function updateMediaControls() {
   const paused = player.paused || player.ended;
   playButton.dataset.paused = String(paused);
@@ -928,6 +956,9 @@ function updateMediaControls() {
   playButton.title = paused ? "Reproduzir (K)" : "Pausar (K)";
   const range = historyRange();
   historySeek.disabled = !range;
+  document.getElementById("zoomIn").disabled = !range || zoomIndex === zoomWindows.length - 1;
+  document.getElementById("zoomOut").disabled = !range || zoomIndex === 0;
+  document.getElementById("zoomLabel").textContent = zoomWindows[zoomIndex] >= 60 ? `${zoomWindows[zoomIndex] / 60} min` : `${zoomWindows[zoomIndex]} s`;
   const live = document.getElementById("goLiveButton");
   const label = document.getElementById("liveLabel");
   live.disabled = !range;
@@ -949,11 +980,12 @@ function updateMediaControls() {
   label.textContent = atLive ? "AO VIVO" : "VOLTAR AO VIVO";
   live.setAttribute("aria-label", atLive ? "Ao vivo" : "Voltar ao vivo");
   document.getElementById("playbackPosition").textContent = nearLive ? (paused ? "Pausado" : player.readyState < 3 ? "Carregando" : "0:00") : `−${historyTime(delay)}`;
-  historySeek.max = Math.floor(range.end - range.start);
+  const visible = timelineRange();
+  historySeek.max = Math.floor(visible.end - visible.start);
   if (audioTimeline.clientWidth && audioTimeline.width !== audioTimeline.clientWidth) drawAudioTimeline();
-  if (!seekingHistory) historySeek.value = Math.max(0, player.currentTime - range.start);
+  if (!seekingHistory) historySeek.value = Math.max(0, Math.min(Number(historySeek.max), player.currentTime - visible.start));
   historySeek.style.setProperty("--played", `${Math.min(100, Number(historySeek.value) / Math.max(1, Number(historySeek.max)) * 100)}%`);
-  historySeek.setAttribute("aria-valuetext", `${historyTime(range.end - range.start - Number(historySeek.value))} atras`);
+  historySeek.setAttribute("aria-valuetext", `${historyTime(range.end - visible.start - Number(historySeek.value))} atras`);
   document.getElementById("historyState").textContent = `${historyTime(range.end - range.start)} de histórico disponível${connectionState !== "connected" ? " · Origem desconectada" : ""}`;
 }
 setInterval(updateMediaControls, 500);
@@ -964,7 +996,8 @@ historySeek.addEventListener("change", async () => {
   seekingHistory = false;
   const range = historyRange();
   if (!range) return;
-  const destination = Math.min(range.end - bufferTarget, range.start + Number(historySeek.value));
+  const visible = timelineRange();
+  const destination = Math.min(range.end - bufferTarget, visible.start + Number(historySeek.value));
   replayingHistory = destination < range.end - bufferTarget - 1;
   applyBuffer();
   player.playbackRate = Number(playbackSpeed.value);
@@ -977,6 +1010,7 @@ document.getElementById("goLiveButton").addEventListener("click", async () => {
   applyBuffer();
   const range = historyRange();
   if (range) player.currentTime = Math.max(range.start, range.end - bufferTarget);
+  zoomEnd = range?.end ?? null;
   try { await player.play(); } catch { subtitle.textContent = "Toque em reproduzir para ouvir"; }
 });
 

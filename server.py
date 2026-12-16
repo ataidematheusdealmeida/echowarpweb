@@ -526,8 +526,8 @@ class EchoWarpController:
             if item.is_file():
                 item.unlink()
         RUNTIME_LOG.write_text("", encoding="utf-8")
-        self.start_ffmpeg()
         self.start_audio_meter()
+        threading.Thread(target=self.monitor_stream_connection, daemon=True).start()
         self.start_silence_watchdog()
         threading.Thread(target=self.monitor_recordings, daemon=True).start()
         threading.Thread(target=self.monitor_server_availability, daemon=True).start()
@@ -541,6 +541,19 @@ class EchoWarpController:
         self.stop_echowarp(save=False)
         self.stop_process("audio meter", self.audio_meter_proc)
         self.stop_process("ffmpeg", self.ffmpeg_proc)
+
+    def monitor_stream_connection(self):
+        """Freeze the HLS history while the upstream source is disconnected."""
+        while not self.stop_event.wait(1):
+            with self.lock:
+                connected = self.status.get("state") in ("connected", "running")
+                proc = self.ffmpeg_proc
+                if not connected and proc is not None:
+                    self.ffmpeg_proc = None
+            if connected:
+                self.start_ffmpeg()
+            elif proc is not None:
+                self.stop_process("ffmpeg (upstream offline)", proc)
 
     def start_audio_meter(self):
         threading.Thread(target=self.monitor_audio_level, daemon=True).start()
@@ -643,6 +656,8 @@ class EchoWarpController:
                     )
                     with self.lock:
                         self.audio_level.update(level)
+                        if self.status.get("state") not in ("connected", "running"):
+                            continue
                         bucket = int(time.time())
                         peak = float(level.get("peak", 0))
                         if self.audio_history and self.audio_history[-1][0] == bucket:
@@ -718,7 +733,7 @@ class EchoWarpController:
                 "-hls_list_size",
                 hls_list_size,
                 "-hls_flags",
-                "delete_segments+append_list+omit_endlist+program_date_time+temp_file",
+                "delete_segments+append_list+omit_endlist+program_date_time+temp_file+discont_start",
                 "-hls_segment_filename",
                 str(HLS_DIR / "segment_%05d.ts"),
                 str(HLS_DIR / "live.m3u8"),
@@ -750,7 +765,10 @@ class EchoWarpController:
         self.write_status("error", f"FFmpeg stopped with code {code}")
         time.sleep(2)
         if not self.stop_event.is_set():
-            self.start_ffmpeg()
+            with self.lock:
+                connected = self.status.get("state") in ("connected", "running")
+            if connected:
+                self.start_ffmpeg()
 
     def start_echowarp(self):
         with self.lock:

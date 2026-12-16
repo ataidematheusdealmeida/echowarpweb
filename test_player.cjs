@@ -99,6 +99,15 @@ const context = vm.createContext({
   vm.runInContext('connectionState = "auth_error"', context);
   await elements.get('goLiveButton').click();
   assert.notEqual(elements.get('liveLabel').textContent, 'AO VIVO');
+  player.currentTime = 1300;
+  await elements.get('zoomIn').click();
+  assert.equal(elements.get('zoomLabel').textContent, '10 min');
+  assert.equal(Number(timeline.max), 600);
+  timeline.value = '100';
+  await timeline.emit('change');
+  assert(player.currentTime >= 100 && player.currentTime <= 1900);
+  await elements.get('zoomOut').click();
+  assert.equal(Number(timeline.max), 1800);
   const originalFetch = context.fetch;
   context.fetch = async () => { throw new Error('Servidor indisponível'); };
   // Supply the field values a browser initializes as strings.
