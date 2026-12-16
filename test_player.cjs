@@ -100,14 +100,18 @@ const context = vm.createContext({
   await elements.get('goLiveButton').click();
   assert.notEqual(elements.get('liveLabel').textContent, 'AO VIVO');
   player.currentTime = 1300;
-  await elements.get('zoomIn').click();
-  assert.equal(elements.get('zoomLabel').textContent, '10 min');
+  elements.get('audioTimeline').events.wheel[0]({ deltaY: -80, clientX: 150, preventDefault() {} });
+  assert.match(elements.get('zoomLabel').textContent, /10 min/);
   assert.equal(Number(timeline.max), 600);
   timeline.value = '100';
   await timeline.emit('change');
   assert(player.currentTime >= 100 && player.currentTime <= 1900);
-  await elements.get('zoomOut').click();
+  elements.get('audioTimeline').events.wheel[0]({ deltaY: 80, clientX: 150, preventDefault() {} });
   assert.equal(Number(timeline.max), 1800);
+  elements.get('audioTimeline').events.touchstart[0]({ touches: [{clientX: 0, clientY: 0}, {clientX: 100, clientY: 0}] });
+  elements.get('audioTimeline').events.touchmove[0]({ touches: [{clientX: 0, clientY: 0}, {clientX: 140, clientY: 0}], preventDefault() {} });
+  assert.equal(Number(timeline.max), 600);
+  elements.get('audioTimeline').events.touchend[0]();
   const originalFetch = context.fetch;
   context.fetch = async () => { throw new Error('Servidor indisponível'); };
   // Supply the field values a browser initializes as strings.

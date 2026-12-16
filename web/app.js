@@ -935,20 +935,61 @@ function timelineRange() {
   zoomEnd = Math.max(full.start + span, Math.min(full.end, zoomEnd));
   return { start: zoomEnd - span, end: zoomEnd };
 }
-function changeZoom(delta) {
+function changeZoom(delta, fraction = null) {
   const old = timelineRange();
   zoomIndex = Math.max(0, Math.min(zoomWindows.length - 1, zoomIndex + delta));
   const full = historyRange();
   if (full && zoomIndex) {
     const span = Math.min(zoomWindows[zoomIndex], full.end - full.start);
-    const center = old ? Math.max(old.start, Math.min(old.end, player.currentTime)) : player.currentTime;
-    zoomEnd = Math.max(full.start + span, Math.min(full.end, center + span / 2));
+    const focus = fraction == null ? Math.max(old.start, Math.min(old.end, player.currentTime)) : old.start + fraction * (old.end - old.start);
+    const position = fraction == null ? 0.5 : fraction;
+    zoomEnd = Math.max(full.start + span, Math.min(full.end, focus + (1 - position) * span));
   } else zoomEnd = null;
   updateMediaControls();
   drawAudioTimeline();
 }
-document.getElementById("zoomIn").addEventListener("click", () => changeZoom(1));
-document.getElementById("zoomOut").addEventListener("click", () => changeZoom(-1));
+let wheelDelta = 0;
+function timelineFraction(event, element) {
+  const bounds = element.getBoundingClientRect?.();
+  return bounds?.width ? Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width)) : 0.5;
+}
+for (const element of [audioTimeline, historySeek]) {
+  element.addEventListener("wheel", (event) => {
+    if (!historyRange()) return;
+    event.preventDefault();
+    wheelDelta += event.deltaY;
+    if (Math.abs(wheelDelta) >= 60) {
+      changeZoom(wheelDelta < 0 ? 1 : -1, timelineFraction(event, element));
+      wheelDelta = 0;
+    }
+  }, { passive: false });
+}
+let pinchDistance = 0;
+function touchDistance(touches) {
+  return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+}
+for (const element of [audioTimeline, historySeek]) {
+  element.addEventListener("touchstart", (event) => {
+    if (event.touches.length === 2) pinchDistance = touchDistance(event.touches);
+  }, { passive: true });
+  element.addEventListener("touchmove", (event) => {
+    if (event.touches.length !== 2 || !pinchDistance || !historyRange()) return;
+    event.preventDefault();
+    const next = touchDistance(event.touches);
+    if (next / pinchDistance > 1.25 || next / pinchDistance < 0.8) {
+      const center = (event.touches[0].clientX + event.touches[1].clientX) / 2;
+      changeZoom(next > pinchDistance ? 1 : -1, timelineFraction({ clientX: center }, element));
+      pinchDistance = next;
+    }
+  }, { passive: false });
+  element.addEventListener("touchend", () => { pinchDistance = 0; });
+}
+historySeek.addEventListener("keydown", (event) => {
+  if (event.key === "+" || event.key === "=" || event.key === "-") {
+    event.preventDefault();
+    changeZoom(event.key === "-" ? -1 : 1);
+  }
+});
 function updateMediaControls() {
   const paused = player.paused || player.ended;
   playButton.dataset.paused = String(paused);
@@ -956,9 +997,7 @@ function updateMediaControls() {
   playButton.title = paused ? "Reproduzir (K)" : "Pausar (K)";
   const range = historyRange();
   historySeek.disabled = !range;
-  document.getElementById("zoomIn").disabled = !range || zoomIndex === zoomWindows.length - 1;
-  document.getElementById("zoomOut").disabled = !range || zoomIndex === 0;
-  document.getElementById("zoomLabel").textContent = zoomWindows[zoomIndex] >= 60 ? `${zoomWindows[zoomIndex] / 60} min` : `${zoomWindows[zoomIndex]} s`;
+  document.getElementById("zoomLabel").textContent = `${zoomWindows[zoomIndex] >= 60 ? `${zoomWindows[zoomIndex] / 60} min` : `${zoomWindows[zoomIndex]} s`} ? role ou pince a linha do tempo para ampliar`;
   const live = document.getElementById("goLiveButton");
   const label = document.getElementById("liveLabel");
   live.disabled = !range;
