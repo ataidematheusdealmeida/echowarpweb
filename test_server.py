@@ -227,3 +227,55 @@ class ReconnectTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StreamRecoveryTests(unittest.TestCase):
+    def controller(self):
+        controller = object.__new__(server.EchoWarpController)
+        controller.lock = threading.RLock()
+        controller.lifecycle_lock = threading.RLock()
+        controller.stop_event = threading.Event()
+        controller.intentional_stop = False
+        controller.config = {"enabled": True}
+        controller.status = {"state": "connected"}
+        controller.ffmpeg_proc = None
+        controller.ffmpeg_started_at = 0
+        controller.ffmpeg_retry_at = 0
+        controller.write_status = Mock()
+        return controller
+
+    def test_two_timeouts_keep_live_process_reference(self):
+        controller = self.controller()
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [server.subprocess.TimeoutExpired("ffmpeg", 5)] * 2
+        controller.ffmpeg_proc = proc
+        with patch.object(server, "append_log"):
+            self.assertFalse(controller.stop_ffmpeg("test"))
+        self.assertIs(controller.ffmpeg_proc, proc)
+        proc.kill.assert_called_once()
+
+    def test_manual_stop_is_not_restarted(self):
+        controller = self.controller()
+        controller.intentional_stop = True
+        controller.start_ffmpeg = Mock()
+        controller.check_stream_connection()
+        controller.start_ffmpeg.assert_not_called()
+
+    def test_connected_source_recovers_missing_encoder(self):
+        controller = self.controller()
+        controller.start_ffmpeg = Mock()
+        controller.check_stream_connection()
+        controller.start_ffmpeg.assert_called_once()
+
+    def test_old_monitor_does_not_clear_replacement(self):
+        controller = self.controller()
+        old = Mock()
+        old.wait.return_value = 1
+        new = Mock()
+        controller.ffmpeg_proc = new
+        controller.monitor_ffmpeg(old)
+        self.assertIs(controller.ffmpeg_proc, new)
+
+if __name__ == "__main__":
+    unittest.main()

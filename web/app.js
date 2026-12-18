@@ -412,8 +412,10 @@ async function refreshStatus() {
       data.echowarp_pid ? `ew ${data.echowarp_pid}` : "ew -",
       data.ffmpeg_pid ? `ffmpeg ${data.ffmpeg_pid}` : "ffmpeg -",
     ].join(" | ");
-    subtitle.textContent = data.detail || "Stream ativo";
-    stream.textContent = data.hls_ready ? streamUrl : "preparando stream";
+    subtitle.textContent = data.state === "connected" && !data.hls_ready
+      ? `Origem conectada; audio ${data.audio_state === "starting" ? "iniciando" : "interrompido - recuperando"}`
+      : (data.detail || "Stream ativo");
+    stream.textContent = data.hls_ready ? streamUrl : "audio ainda nao disponivel";
     audioLevel.textContent = formatAudioLevel(data.audio_level);
     updateMeterLevel(data.audio_level);
     audioHistory = data.audio_history || [];

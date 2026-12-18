@@ -351,6 +351,8 @@ class EchoWarpController:
         self.config = self.load_config()
         self.servers = self.load_servers()
         self.ffmpeg_proc = None
+        self.ffmpeg_started_at = 0
+        self.ffmpeg_retry_at = 0
         self.echowarp_proc = None
         self.audio_meter_proc = None
         self.audio_history = deque(maxlen=1800)
@@ -540,37 +542,81 @@ class EchoWarpController:
         self.stop_event.set()
         self.stop_echowarp(save=False)
         self.stop_process("audio meter", self.audio_meter_proc)
-        self.stop_process("ffmpeg", self.ffmpeg_proc)
+        self.stop_ffmpeg("shutdown")
 
     def monitor_stream_connection(self):
-        """Freeze the HLS history while the upstream source is disconnected."""
+        """Supervise source and HLS without letting an isolated failure kill this thread."""
         while not self.stop_event.wait(1):
+            try:
+                self.check_stream_connection()
+            except Exception as exc:
+                append_log(f"Stream supervisor error: {exc}")
+
+    def hls_health(self):
+        with self.lock:
+            proc = self.ffmpeg_proc
+            started = self.ffmpeg_started_at
+        grace = max(20, env_int("HLS_STALE_SECONDS", 30))
+        try:
+            age = max(0, time.time() - (HLS_DIR / "live.m3u8").stat().st_mtime)
+        except OSError:
+            age = None
+        running = proc is not None and proc.poll() is None
+        ready = (running and age is not None and age <= grace and started > 0
+                 and self.status.get("state") in ("connected", "running")
+                 and not self.intentional_stop and not self.stop_event.is_set())
+        return {"audio_state": "ready" if ready else "starting" if running and time.time() - started <= grace else "stalled",
+                "hls_ready": ready, "playlist_age_seconds": round(age, 1) if age is not None else None}
+
+    def check_stream_connection(self):
+        with self.lifecycle_lock:
             with self.lock:
-                connected = self.status.get("state") in ("connected", "running")
+                connected = (not self.stop_event.is_set() and not self.intentional_stop
+                             and self.config.get("enabled", True)
+                             and self.status.get("state") in ("connected", "running"))
                 proc = self.ffmpeg_proc
-                if not connected and proc is not None:
-                    self.ffmpeg_proc = None
-            if connected:
+            if not connected:
+                if proc is not None:
+                    self.stop_ffmpeg("upstream offline")
+                return
+            if proc is not None and proc.poll() is None:
+                if self.hls_health()["audio_state"] == "stalled":
+                    append_log("HLS playlist stale; restarting FFmpeg")
+                    self.stop_ffmpeg("stale playlist")
+                return
+            if time.monotonic() >= self.ffmpeg_retry_at:
                 self.start_ffmpeg()
-            elif proc is not None:
-                self.stop_process("ffmpeg (upstream offline)", proc)
+
+    def stop_ffmpeg(self, reason="stop"):
+        with self.lifecycle_lock:
+            with self.lock:
+                proc = self.ffmpeg_proc
+            if proc is None:
+                return True
+            stopped = self.stop_process(f"ffmpeg ({reason})", proc)
+            with self.lock:
+                if stopped and self.ffmpeg_proc is proc:
+                    self.ffmpeg_proc = None
+                    self.ffmpeg_started_at = 0
+                self.ffmpeg_retry_at = time.monotonic() + 5
+            self.write_status()
+            return stopped
 
     def start_audio_meter(self):
         threading.Thread(target=self.monitor_audio_level, daemon=True).start()
 
     def start_silence_watchdog(self):
-        seconds = env_int("SILENCE_RESTART_SECONDS", 0)
+        seconds = env_int("SILENCE_RESTART_SECONDS", 90)
         if seconds > 0:
             threading.Thread(target=self.monitor_silence, daemon=True).start()
 
     def monitor_silence(self):
-        restart_after = env_int("SILENCE_RESTART_SECONDS", 0)
+        restart_after = env_int("SILENCE_RESTART_SECONDS", 90)
         cooldown = env_int("SILENCE_RESTART_COOLDOWN_SECONDS", 120)
         dbfs_threshold = env_float("SILENCE_DBFS_THRESHOLD", -88.0)
         peak_threshold = env_float("SILENCE_PEAK_THRESHOLD", 0.0005)
 
-        while not self.stop_event.is_set():
-            time.sleep(5)
+        while not self.stop_event.wait(5):
             with self.lock:
                 config = dict(self.config)
                 status = dict(self.status)
@@ -580,14 +626,18 @@ class EchoWarpController:
                 config.get("enabled", True)
                 and config.get("role", "client") == "client"
                 and status.get("state") == "connected"
+                and not self.intentional_stop
+                and self.echowarp_proc is not None
+                and self.echowarp_proc.poll() is None
             )
+            now = time.time()
             silent = (
                 level.get("ok")
+                and now - (level.get("updated_at") or 0) < 10
                 and float(level.get("dbfs", -120.0)) <= dbfs_threshold
                 and float(level.get("peak", 0.0)) <= peak_threshold
             )
 
-            now = time.time()
             if not active_client or not silent:
                 with self.lock:
                     self.silence_started_at = None
@@ -604,9 +654,14 @@ class EchoWarpController:
                 self.last_silence_restart_at = now
                 self.silence_started_at = None
 
-            append_log(f"Audio silent for {int(silent_for)}s; restarting EchoWarp")
-            self.write_status("reconnecting", "Sem audio; reiniciando EchoWarp")
-            self.restart_echowarp()
+            with self.lifecycle_lock:
+                with self.lock:
+                    if (self.stop_event.is_set() or self.intentional_stop or not self.config.get("enabled", True)
+                            or self.status.get("state") != "connected"):
+                        continue
+                append_log(f"Audio silent for {int(silent_for)}s; restarting EchoWarp")
+                self.write_status("reconnecting", "Sem audio; reiniciando EchoWarp")
+                self.restart_echowarp()
 
     def monitor_audio_level(self):
         pulse_sink = os.environ.get("PULSE_SINK_NAME", "echowarp_web")
@@ -635,7 +690,9 @@ class EchoWarpController:
                     self.audio_level.update(
                         {"ok": False, "detail": str(exc), "updated_at": int(time.time())}
                     )
-                return
+                if self.stop_event.wait(5):
+                    return
+                continue
 
             with self.lock:
                 self.audio_meter_proc = proc
@@ -671,7 +728,11 @@ class EchoWarpController:
                         proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                        proc.wait(timeout=2)
+                        try:
+                            proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            append_log("Audio meter still alive after kill timeout")
+                            return
                 with self.lock:
                     if self.audio_meter_proc is proc:
                         self.audio_meter_proc = None
@@ -687,9 +748,15 @@ class EchoWarpController:
                 time.sleep(2)
 
     def start_ffmpeg(self):
-        with self.lock:
-            if self.ffmpeg_proc and self.ffmpeg_proc.poll() is None:
+        with self.lifecycle_lock, self.lock:
+            if (self.stop_event.is_set() or self.intentional_stop or not self.config.get("enabled", True)
+                    or self.status.get("state") not in ("connected", "running")
+                    or time.monotonic() < self.ffmpeg_retry_at):
                 return
+            if self.ffmpeg_proc is not None:
+                if self.ffmpeg_proc.poll() is None:
+                    return
+                self.ffmpeg_proc = None
             pulse_sink = os.environ.get("PULSE_SINK_NAME", "echowarp_web")
             pulse_rate = str(env_int("PULSE_RATE", 48000))
             pulse_channels = str(env_int("PULSE_CHANNELS", 2))
@@ -738,37 +805,39 @@ class EchoWarpController:
                 str(HLS_DIR / "segment_%05d.ts"),
                 str(HLS_DIR / "live.m3u8"),
             ])
-            self.ffmpeg_proc = subprocess.Popen(
-                args,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError as exc:
+                self.ffmpeg_retry_at = time.monotonic() + 5
+                append_log(f"FFmpeg start failed: {exc}")
+                return
+            self.ffmpeg_proc = proc
+            self.ffmpeg_started_at = time.time()
             append_log("Started FFmpeg HLS encoder")
             threading.Thread(
                 target=self.pipe_logs,
-                args=("ffmpeg", self.ffmpeg_proc),
+                args=("ffmpeg", proc),
                 daemon=True,
             ).start()
-            threading.Thread(target=self.monitor_ffmpeg, daemon=True).start()
+            threading.Thread(target=self.monitor_ffmpeg, args=(proc,), daemon=True).start()
 
-    def monitor_ffmpeg(self):
-        proc = self.ffmpeg_proc
+    def monitor_ffmpeg(self, proc):
         code = proc.wait()
-        if self.stop_event.is_set():
-            return
-        with self.lock:
+        with self.lifecycle_lock, self.lock:
             if proc is not self.ffmpeg_proc:
                 return
-        append_log(f"FFmpeg stopped with code {code}")
-        self.write_status("error", f"FFmpeg stopped with code {code}")
-        time.sleep(2)
-        if not self.stop_event.is_set():
-            with self.lock:
-                connected = self.status.get("state") in ("connected", "running")
-            if connected:
-                self.start_ffmpeg()
+            self.ffmpeg_proc = None
+            self.ffmpeg_started_at = 0
+            self.ffmpeg_retry_at = time.monotonic() + 5
+            if not self.stop_event.is_set() and not self.intentional_stop:
+                append_log(f"FFmpeg stopped with code {code}")
+            self.write_status()
 
     def start_echowarp(self):
         with self.lock:
@@ -880,14 +949,21 @@ class EchoWarpController:
 
     def stop_process(self, label, proc):
         if not proc or proc.poll() is not None:
-            return
+            return True
         append_log(f"Stopping {label}")
-        proc.terminate()
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    append_log(f"{label} still alive after kill timeout")
+        except (OSError, subprocess.SubprocessError) as exc:
+            append_log(f"Could not stop {label}: {exc}")
+        return proc.poll() is not None
 
     def restart_echowarp(self):
         with self.lifecycle_lock:
@@ -900,6 +976,7 @@ class EchoWarpController:
     def stop_echowarp(self, save=True):
         with self.lifecycle_lock:
             self.stop_recording()
+            self.stop_ffmpeg("manual stop")
             with self.lock:
                 self.connection_generation += 1
                 self.intentional_stop = True
@@ -1405,7 +1482,7 @@ class EchoWarpHandler(BaseHTTPRequestHandler):
             data["audio_level"] = dict(self.server.controller.audio_level)
             with self.server.controller.lock:
                 data["audio_history"] = list(self.server.controller.audio_history)
-            data["hls_ready"] = (HLS_DIR / "live.m3u8").exists()
+            data.update(self.server.controller.hls_health())
             data["recording"] = self.server.controller.recording_status()
             self.send_json(data)
             return
